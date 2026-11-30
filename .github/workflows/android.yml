@@ -1,0 +1,77 @@
+name: android-apk
+
+# 只在手动触发 / 打 tag 时跑：Android 构建要拉 Android SDK，耗时远高于 Web 构建，
+# 不适合挂在每次 push 上。
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'APK 内置的默认服务器地址（留空则 App 内手填）'
+        required: false
+        default: ''
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug-apk:
+    name: Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # Capacitor 6 只支持 JDK 17，别升 21
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: 安装 Android SDK 组件
+        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建 Web 并同步到 Android 工程
+        env:
+          VITE_DEFAULT_SERVER: ${{ github.event.inputs.server_url }}
+        run: |
+          npm run build
+          npx cap sync android
+
+      # 仓库里没有签名证书（.gitignore 已排除），所以 CI 出的是 debug 包：
+      # debug 签名可直接安装；要出正式签名包请本地用 npm run apk + keystore。
+      - name: 构建 Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --console=plain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eado-control-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          retention-days: 14
+          if-no-files-found: error

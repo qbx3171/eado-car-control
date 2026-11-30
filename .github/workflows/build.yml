@@ -1,0 +1,117 @@
+name: build
+
+# Web 构建 → 后端冒烟 → 产出 dist 制品 → 打 Docker 镜像推到 ghcr.io
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支上的旧任务直接取消，避免排队白跑
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  web:
+    name: Web 构建 + 后端冒烟
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # 有 package-lock.json，用 ci 保证依赖可复现
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
+      - name: 构建前端
+        run: npm run build
+
+      - name: 校验构建产物
+        run: |
+          test -f dist/index.html
+          test -n "$(ls dist/assets/*.js 2>/dev/null)"
+          test -n "$(ls dist/assets/*.css 2>/dev/null)"
+          du -sh dist
+
+      # 后端口配置写死在 server/config.json（8787），没有 PORT 环境变量
+      - name: 后端冒烟测试
+        run: |
+          node server/index.js > server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          echo "健康检查：$(curl -fsS http://127.0.0.1:8787/healthz)"
+          curl -fsS http://127.0.0.1:8787/healthz | grep -q '"ok":true'
+          curl -fsS http://127.0.0.1:8787/ | grep -q 'id="root"'
+          echo "冒烟通过：后端已托管 dist 并能响应 /healthz"
+
+      - name: 失败时输出后端日志
+        if: failure()
+        run: cat server.log || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist-${{ github.sha }}
+          path: dist
+          retention-days: 14
+          if-no-files-found: error
+
+  docker:
+    name: Docker 镜像 → ghcr.io
+    runs-on: ubuntu-latest
+    needs: web
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 登录 ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成镜像标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
